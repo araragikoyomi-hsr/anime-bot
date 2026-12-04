@@ -23,7 +23,7 @@ import checks
 import jobs
 import library
 from jobs import Config, DiskSpaceError, ItemResult, Job
-from mal import ANILIST_RE, MAL_RE, Tenrai, MalError, Plan, build_plan
+from mal import ANILIST, ANILIST_RE, MAL_RE, TENRAI, Tenrai, MalError, Plan, build_plan
 from store import Store, history_record, job_from_dict
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -305,7 +305,7 @@ class AnimeBot(discord.Client):
 
     async def setup_hook(self) -> None:
         self.http_session = aiohttp.ClientSession(headers={"User-Agent": "anime-bot/1.0"})
-        self.jikan = Tenrai(self.http_session)
+        self.jikan = Tenrai(self.http_session, cfg.work_dir / "mal-cache.json")
         restore_queue()
         self.worker_task = asyncio.create_task(worker())
         if GUILD_ID:                            # guild sync is instant; global takes up to an hour
@@ -327,6 +327,20 @@ bot = AnimeBot()
 
 
 # ----------------------------------------------------------- retry buttons
+class TimedView(discord.ui.View):
+    """Greys out its buttons when it times out, instead of leaving dead 'interaction failed' buttons."""
+    msg = None
+
+    async def on_timeout(self) -> None:
+        for child in self.children:
+            child.disabled = True
+        if self.msg:
+            try:
+                await self.msg.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
 class SearchModal(discord.ui.Modal, title="Retry with different search text"):
     text = discord.ui.TextInput(label="Search text (first failed item only)", max_length=100,
                                 placeholder="Title as it appears on the download source")
@@ -444,7 +458,7 @@ def preview_embed(plan: Plan, states: dict, selected: set, opts: Opts) -> discor
         extra = " — in library" if done else (f" — {have}/{want or '?'} in library" if have else "")
         lines.append(f"{mark} **{item_label(p, plan)}** · {e.display} ({eps}){extra}")
     if plan.truncated:
-        lines.append("\n*Large franchise: only the first entries were loaded.*")
+        lines.append("\n*Some entries weren't loaded (large franchise or a lookup failed), so this list may be incomplete.*")
     emb = discord.Embed(title=plan.title, description="\n".join(lines)[:4000], colour=discord.Colour.green())
     focus = next((p.entry for p in plan.items if p.entry.mal_id == plan.focus_id), None)
     if focus and focus.image:
@@ -461,10 +475,10 @@ def preview_embed(plan: Plan, states: dict, selected: set, opts: Opts) -> discor
     return emb
 
 
-class PreviewView(discord.ui.View):
+class PreviewView(TimedView):
     def __init__(self, owner: int, entries: list, truncated: bool, plan: Plan, states: dict,
                  selected: set, opts: Opts, channel_id: int):
-        super().__init__(timeout=600)
+        super().__init__(timeout=1800)
         self.owner, self.entries, self.truncated = owner, entries, truncated
         self.plan, self.opts, self.channel_id = plan, opts, channel_id
         self.states = states
@@ -576,9 +590,9 @@ class PreviewView(discord.ui.View):
         await interaction.response.edit_message(content="Cancelled.", embed=None, view=None)
 
 
-class SearchView(discord.ui.View):
+class SearchView(TimedView):
     def __init__(self, owner: int, results: list, on_pick):
-        super().__init__(timeout=300)
+        super().__init__(timeout=900)
         self.owner, self.on_pick = owner, on_pick
         options = [discord.SelectOption(
             label=e.display[:100], value=str(e.mal_id),
@@ -623,6 +637,7 @@ async def show_preview(msg, owner: int, channel_id: int, mal_id: int, opts: Opts
                        embed=None, view=None)
         return
     view = PreviewView(owner, entries, truncated, plan, states, selected, opts, channel_id)
+    view.msg = msg
     await msg.edit(content=None, embed=preview_embed(plan, states, selected, opts), view=view)
 
 
@@ -642,7 +657,9 @@ async def handle_query(msg, owner: int, channel_id: int, query: str, opts: Opts)
     async def after_pick(mal_id: int) -> None:
         await show_preview(msg, owner, channel_id, mal_id, opts)
 
-    await msg.edit(content="Which one did you mean?", view=SearchView(owner, value, after_pick))
+    sview = SearchView(owner, value, after_pick)
+    sview.msg = msg
+    await msg.edit(content="Which one did you mean?", view=sview)
 
 
 def allowed(user_id: int) -> bool:
@@ -806,6 +823,39 @@ class HealthView(discord.ui.View):
             text += f"\n⚠️ {len(errors)} problem(s):\n" + "\n".join(errors[:5])
         text += "\nRe-run the downloads for anything that was quarantined; a library scan in Jellyfin may be needed."
         await interaction.edit_original_response(content=text[:1900])
+
+
+async def _probe(method: str, url: str, **kw) -> str:
+    t = time.monotonic()
+    try:
+        async with bot.http_session.request(method, url, timeout=aiohttp.ClientTimeout(total=10), **kw) as r:
+            await r.read()
+            took = time.monotonic() - t
+            return f"✅ {r.status} · {took:.1f}s" if r.status < 500 else f"⚠️ HTTP {r.status} · {took:.1f}s"
+    except asyncio.TimeoutError:
+        return "❌ timed out after 10s"
+    except aiohttp.ClientError as ex:
+        return f"❌ {type(ex).__name__}"
+
+
+@bot.tree.command(name="ping", description="Check that the bot can reach its services (good first step for timeouts)")
+async def ping_cmd(interaction: discord.Interaction) -> None:
+    if not allowed(interaction.user.id):
+        await interaction.response.send_message("⛔ Not allowed.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    gql = {"query": "{ Page(perPage:1){ pageInfo{ total } } }"}
+    checks_ = [_probe("GET", f"{TENRAI}/anime/1"), _probe("POST", ANILIST, json=gql)]
+    names = ["MAL lookup (Tenrai)", "AniList"]
+    if cfg.jellyfin_url:
+        checks_.append(_probe("GET", f"{cfg.jellyfin_url}/System/Info/Public"))
+        names.append("Jellyfin")
+    results = await asyncio.gather(*checks_)
+    lines = [f"**{n}**: {r}" for n, r in zip(names, results)]
+    lines.append(f"**Disk free (anime)**: {checks.free_gb(cfg.anime_dir):.0f} GB")
+    for tool in ("ani-cli", "yt-dlp", "ffmpeg", "ffprobe"):
+        lines.append(f"**{tool}**: {'✅' if shutil.which(tool) else '❌ not on PATH'}")
+    await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
 @bot.tree.command(name="health", description="Scan the library for broken or leftover files")

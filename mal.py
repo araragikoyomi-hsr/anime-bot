@@ -7,13 +7,19 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import json
+import logging
+import os
+import random
 import re
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Optional
 
 import aiohttp
+
+log = logging.getLogger(__name__)
 
 TENRAI = "https://api.tenrai.org/v1"
 ANILIST = "https://graphql.anilist.co"
@@ -24,6 +30,8 @@ ANILIST_RE = re.compile(r"anilist\.co/anime/(\d+)", re.I)
 MAX_ENTRIES = 40          # safety cap for huge franchises
 MAX_SELECTABLE = 25       # Discord dropdown limit
 MAX_EXTRA_FETCH = 20      # side-story / "other" candidates looked up per franchise
+CACHE_TTL = 14 * 86400      # finished shows rarely change
+AIRING_TTL = 86400          # airing shows: episode counts change
 MAX_TERMS = 3             # search terms tried per entry (each wrong-show probe costs a download)
 
 SPECIAL_TYPES = {"OVA", "Special"}          # filed under Specials (season 0)
@@ -100,23 +108,61 @@ def parse_entry(d: dict) -> Entry:
 class Tenrai:
     """Tiny rate-limited Tenrai client (their limit is ~3 requests/second)."""
 
-    def __init__(self, session: aiohttp.ClientSession):
+    def __init__(self, session: aiohttp.ClientSession, cache_path=None):
         self.s = session
         self._lock = asyncio.Lock()
         self._last = 0.0
-        self._cache: dict[int, Entry] = {}
+        self._cache: dict[int, tuple] = {}      # mal_id -> (Entry, fetched_at)
+        self._cache_path = cache_path
+        self._dirty = False
+        self._load_cache()
+
+    # ---- disk cache: survives restarts, so repeat lookups are instant and don't hit the API
+    def _load_cache(self) -> None:
+        if not self._cache_path:
+            return
+        try:
+            raw = json.loads(open(self._cache_path, encoding="utf-8").read())
+            for k, v in raw.items():
+                self._cache[int(k)] = (Entry(**v["e"]), float(v["t"]))
+        except (OSError, ValueError, TypeError, KeyError):
+            self._cache.clear()                 # missing or corrupt: just start fresh
+
+    def _save_cache(self) -> None:
+        if not (self._cache_path and self._dirty):
+            return
+        data = {}
+        for mid, (e, t) in self._cache.items():
+            d = asdict(e)
+            d["parent_id"] = None               # depends on which franchise walk found it
+            data[str(mid)] = {"t": t, "e": d}
+        tmp = f"{self._cache_path}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, self._cache_path)
+            self._dirty = False
+        except OSError as ex:
+            log.warning("couldn't save lookup cache: %s", ex)
+
+    @staticmethod
+    def _fresh(e: Entry, fetched_at: float) -> bool:
+        ttl = AIRING_TTL if e.status == "Currently Airing" else CACHE_TTL
+        return time.time() - fetched_at < ttl
 
     async def _get(self, path: str, params: Optional[dict] = None):
+        reason = "no response"
         for attempt in range(4):
             async with self._lock:
                 wait = 0.45 - (time.monotonic() - self._last)
                 if wait > 0:
                     await asyncio.sleep(wait)
                 self._last = time.monotonic()
+            delay = 2 * (attempt + 1) + random.random()
             try:
                 async with self.s.get(
                     f"{TENRAI}{path}", params=params,
-                    timeout=aiohttp.ClientTimeout(total=20),
+                    timeout=aiohttp.ClientTimeout(total=15),
                 ) as r:
                     if r.status == 200:
                         return await r.json()
@@ -124,19 +170,29 @@ class Tenrai:
                         return None
                     if r.status not in (429, 500, 502, 503, 504):
                         raise MalError(f"Tenrai returned HTTP {r.status}")
-            except (aiohttp.ClientError, asyncio.TimeoutError):
-                pass
-            await asyncio.sleep(2 * (attempt + 1))
-        raise MalError("Tenrai (MAL lookup) isn't responding right now - try again in a minute.")
+                    reason = f"HTTP {r.status}"
+                    ra = r.headers.get("Retry-After", "")
+                    if ra.isdigit():            # the server told us how long to wait: obey it
+                        delay = min(int(ra), 30) + random.random()
+            except asyncio.TimeoutError:
+                reason = "timed out"
+            except aiohttp.ClientError as ex:
+                reason = type(ex).__name__
+            log.warning("Tenrai %s failed: %s (try %d/4)", path, reason, attempt + 1)
+            if attempt < 3:
+                await asyncio.sleep(delay)
+        raise MalError(f"Tenrai (MAL lookup) isn't responding right now ({reason}) - try again in a minute.")
 
     async def get_entry(self, mal_id: int) -> Optional[Entry]:
-        if mal_id in self._cache:
-            return self._cache[mal_id]
+        hit = self._cache.get(mal_id)
+        if hit and self._fresh(*hit):
+            return hit[0]
         j = await self._get(f"/anime/{mal_id}/full")
         if not j or "data" not in j:
             return None
         e = parse_entry(j["data"])
-        self._cache[mal_id] = e
+        self._cache[mal_id] = (e, time.time())
+        self._dirty = True
         return e
 
     async def search(self, text: str, limit: int = 8) -> list[Entry]:
@@ -195,7 +251,13 @@ class Tenrai:
             if len(seen) >= MAX_ENTRIES:
                 truncated = True
                 break
-            e = await self.get_entry(mid)
+            try:
+                e = await self.get_entry(mid)
+            except MalError:
+                if mid == start_id:
+                    raise                   # can't even load the show asked for
+                truncated = True            # a related entry failed: show what we have, flagged incomplete
+                continue
             if not e:
                 if mid == start_id:
                     raise MalError("MAL doesn't have an anime with that ID.")
@@ -208,16 +270,24 @@ class Tenrai:
                 todo.extend(pid for pid in e.parents if pid not in seen)
             candidates.extend((rel, rid, mid) for rel, rid in e.extras if rid not in seen)
 
-        fetched = 0
+        extra_ids: list = []
         for rel, rid, found_from in sorted(candidates, key=lambda c: EXTRA_RELATIONS.index(c[0])):
-            if rid in seen:
-                continue
-            if fetched >= MAX_EXTRA_FETCH:
-                break
-            fetched += 1
-            if fetched == 1:
-                await tick("looking for OVAs and specials")
-            e = await self.get_entry(rid)
+            if rid not in seen and all(rid != x[0] for x in extra_ids):
+                extra_ids.append((rid, found_from))
+        extra_ids = extra_ids[:MAX_EXTRA_FETCH]
+        if extra_ids:
+            await tick("looking for OVAs and specials")
+        sem = asyncio.Semaphore(3)              # a few at once; the rate limiter still spaces requests
+
+        async def fetch_extra(rid: int):
+            async with sem:
+                try:
+                    return await self.get_entry(rid)
+                except MalError:
+                    return None                 # one flaky side story shouldn't sink the whole lookup
+
+        found = await asyncio.gather(*(fetch_extra(rid) for rid, _ in extra_ids))
+        for (rid, found_from), e in zip(extra_ids, found):
             if e and (e.type in SPECIAL_TYPES or e.type == "TV Special"):
                 if e.parent_id is None:
                     e.parent_id = found_from
@@ -228,6 +298,7 @@ class Tenrai:
             if e.type in SPECIAL_TYPES and e.parent_id is None:
                 e.parent_id = next((pid for pid in e.parents if pid in seen), None)
 
+        await asyncio.to_thread(self._save_cache)
         entries = sorted(seen.values(), key=lambda e: (e.aired_from or "9999", e.mal_id))
         return entries, truncated
 
